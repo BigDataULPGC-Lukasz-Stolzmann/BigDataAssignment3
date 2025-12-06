@@ -1,0 +1,12 @@
+/target/
+Cargo.lock
+
+# LaTeX artifacts
+*.aux
+*.log
+*.out
+*.toc
+*.synctex.gz
+
+# macOS
+.DS_Store

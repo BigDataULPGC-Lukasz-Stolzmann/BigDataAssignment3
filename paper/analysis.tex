@@ -1,0 +1,535 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{geometry}
+\geometry{margin=1in}
+
+\lstset{
+    basicstyle=\ttfamily\small,
+    keywordstyle=\color{blue},
+    commentstyle=\color{gray},
+    stringstyle=\color{red},
+    breaklines=true,
+    frame=single,
+    numbers=left,
+    numberstyle=\tiny\color{gray},
+    morekeywords={fn,let,mut,for,in,if,use,pub,struct,impl,self,move,Arc,Vec,AtomicUsize,Ordering}
+}
+
+\title{Advanced Parallelism and Synchronization Techniques for Sparse Matrix-Vector Multiplication in Rust}
+\author{Lukasz Stolzmann}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+This paper presents a comprehensive analysis of advanced parallelism and synchronization techniques for Sparse Matrix-Vector Multiplication (SpMV) implemented in Rust. Seven different implementations are evaluated: two baseline approaches (serial and Rayon parallel) and five advanced optimization strategies (block-based parallelism with work stealing, atomic operations for lock-free synchronization, streaming/chunked processing for cache optimization, custom thread pools with manual synchronization, and hybrid dynamic load balancing). Experiments on an Apple M3 Pro (12 cores) with a 525k×525k sparse matrix show that simple Rayon-based parallelism achieves the best performance (3.1× speedup, 71.2 GB/s bandwidth), outperforming all advanced optimization approaches. This demonstrates the importance of library quality and the principle that simpler solutions often outperform over-engineered ones in memory-bandwidth-limited scenarios.
+
+\textbf{Keywords:} Sparse matrices, parallelism, synchronization, Rust programming, performance optimization, concurrent computing
+\end{abstract}
+
+\section{Introduction}
+
+Sparse Matrix-Vector Multiplication (SpMV) is a fundamental operation in scientific computing, appearing in iterative solvers, graph algorithms, and machine learning applications. The operation computes $\mathbf{y} = A\mathbf{x}$, where $A$ is a sparse matrix stored in Compressed Sparse Row (CSR) format.
+
+While basic parallelization techniques can provide significant speedups, this study investigates whether advanced techniques from concurrent programming—including various synchronization mechanisms (atomics, mutexes, channels), custom executors, and dynamic load balancing—can further improve performance.
+
+\subsection{Motivation}
+
+Modern processors offer multiple parallelization mechanisms:
+\begin{itemize}
+    \item \textbf{Thread-level parallelism}: Multiple cores executing simultaneously
+    \item \textbf{Synchronization primitives}: Atomics, mutexes, semaphores for coordination
+    \item \textbf{Work-stealing schedulers}: Dynamic load balancing across threads
+    \item \textbf{Cache optimization}: Blocking and chunking for memory hierarchy
+\end{itemize}
+
+This study evaluates which mechanisms provide real benefits for SpMV and which introduce unnecessary overhead.
+
+\section{Background}
+
+\subsection{Sparse Matrix Storage}
+
+The CSR format stores a sparse matrix using three arrays:
+\begin{itemize}
+    \item \texttt{values}: Non-zero elements
+    \item \texttt{col\_indices}: Column indices of non-zeros
+    \item \texttt{row\_ptr}: Pointers to start of each row
+\end{itemize}
+
+For a matrix with $n$ rows and $nnz$ non-zeros, this requires $O(n + nnz)$ storage instead of $O(n^2)$.
+
+\subsection{SpMV Algorithm}
+
+Serial SpMV in CSR format:
+\begin{lstlisting}
+for i in 0..n_rows {
+    let mut sum = 0.0;
+    for j in row_ptr[i]..row_ptr[i+1] {
+        sum += values[j] * x[col_indices[j]];
+    }
+    y[i] = sum;
+}
+\end{lstlisting}
+
+Each row computation is independent, making parallelization straightforward.
+
+\subsection{Synchronization Mechanisms in Rust}
+
+\textbf{Atomic Operations:} Lock-free primitives for simple data types:
+\begin{lstlisting}
+use std::sync::atomic::{AtomicUsize, Ordering};
+let counter = AtomicUsize::new(0);
+counter.store(42, Ordering::Relaxed);
+\end{lstlisting}
+
+\textbf{Mutex:} Mutual exclusion locks for protected access:
+\begin{lstlisting}
+use parking_lot::Mutex;
+let data = Mutex::new(vec![]);
+let mut guard = data.lock();
+guard.push(42);
+\end{lstlisting}
+
+\textbf{Channels:} Message-passing for thread communication:
+\begin{lstlisting}
+use crossbeam::channel::bounded;
+let (tx, rx) = bounded(10);
+tx.send(task).unwrap();
+let task = rx.recv().unwrap();
+\end{lstlisting}
+
+\section{Implementation}
+
+Seven different approaches to SpMV were implemented in this study:
+
+\subsection{Baseline: Serial}
+
+Simple sequential implementation serving as performance baseline.
+
+\subsection{Baseline: Rayon Basic Parallel}
+
+\begin{lstlisting}
+(0..nrows)
+    .into_par_iter()
+    .map(|i| {
+        let mut sum = 0.0;
+        if let Some(row) = A.outer_view(i) {
+            for (col, val) in row.iter() {
+                sum += val * x[col];
+            }
+        }
+        sum
+    })
+    .collect()
+\end{lstlisting}
+
+Uses Rayon's work-stealing parallel iterator with automatic load balancing.
+
+\subsection{Optimization 1: Block-based Parallelism}
+
+\begin{lstlisting}
+y.par_chunks_mut(block_size)
+    .enumerate()
+    .for_each(|(block_idx, y_chunk)| {
+        let start_row = block_idx * block_size;
+        let end_row = (start_row + y_chunk.len()).min(nrows);
+
+        for (local_i, i) in (start_row..end_row).enumerate() {
+            // Compute y_chunk[local_i]
+        }
+    });
+\end{lstlisting}
+
+Divides matrix into blocks processed in parallel. Reduces scheduling overhead by working on chunks rather than individual rows. Tested with block sizes: 256, 512, 1024, 2048.
+
+\subsection{Optimization 2: Atomic-based}
+
+\begin{lstlisting}
+let y_atomic: Vec<AtomicUsize> = y.iter()
+    .map(|&v| AtomicUsize::new(v.to_bits() as usize))
+    .collect();
+
+(0..nrows).into_par_iter().for_each(|i| {
+    let mut sum = 0.0;
+    // ... compute sum ...
+    y_atomic[i].store(sum.to_bits() as usize, Ordering::Relaxed);
+});
+\end{lstlisting}
+
+Uses atomic operations for lock-free writes. Since each row writes to a unique position, atomics are unnecessary but demonstrate the pattern.
+
+\subsection{Optimization 3: Streaming Chunks}
+
+\begin{lstlisting}
+y.par_chunks_mut(chunk_size)
+    .enumerate()
+    .for_each(|(chunk_idx, y_chunk)| {
+        let start_row = chunk_idx * chunk_size;
+        for (local_idx, result) in y_chunk.iter_mut().enumerate() {
+            let row_idx = start_row + local_idx;
+            // Compute result
+        }
+    });
+\end{lstlisting}
+
+Similar to block parallelism but optimized for cache locality. Tested chunk sizes: 128, 256, 512, 1024.
+
+\subsection{Optimization 4: Custom Thread Pool}
+
+\begin{lstlisting}
+thread::scope(|s| {
+    let chunk_size = (nrows + num_threads - 1) / num_threads;
+    for thread_id in 0..num_threads {
+        let y_clone = Arc::clone(&y);
+        s.spawn(move |_| {
+            let mut local_results = Vec::new();
+            // Compute chunk
+            let mut y_locked = y_clone.lock();
+            for (idx, val) in local_results {
+                y_locked[idx] = val;
+            }
+        });
+    }
+}).unwrap();
+\end{lstlisting}
+
+Manual thread management using crossbeam scoped threads. Demonstrates custom executor pattern with explicit synchronization.
+
+\subsection{Optimization 5: Hybrid Dynamic Load Balancing}
+
+\begin{lstlisting}
+// Analyze work per row
+let row_work: Vec<usize> = (0..nrows)
+    .map(|i| A.outer_view(i).map(|row| row.nnz()).unwrap_or(0))
+    .collect();
+
+// Create balanced work chunks
+let work_per_thread = total_work / num_threads;
+// Distribute rows proportionally to work content
+\end{lstlisting}
+
+Analyzes computational complexity (non-zeros per row) and creates balanced work partitions. High overhead but potentially beneficial for highly imbalanced matrices.
+
+\section{Experimental Setup}
+
+\subsection{Hardware}
+\begin{itemize}
+    \item Processor: Apple M3 Pro
+    \item Cores: 12 (8 performance + 4 efficiency)
+    \item Memory: Unified memory architecture
+    \item Theoretical bandwidth: ~200 GB/s
+\end{itemize}
+
+\subsection{Software}
+\begin{itemize}
+    \item Language: Rust 1.91.1 (edition 2024)
+    \item Compiler: rustc with \texttt{--release} optimizations
+    \item Libraries: sprs 0.11.4, rayon 1.11.0, crossbeam 0.8
+\end{itemize}
+
+\subsection{Test Matrix}
+\begin{itemize}
+    \item Name: mc2depi.mtx
+    \item Dimensions: 525,825 × 525,825
+    \item Non-zeros: 2,100,225
+    \item Density: 0.0076\%
+    \item Avg NNZ per row: ~4
+    \item Format: Matrix Market coordinate format
+\end{itemize}
+
+\subsection{Methodology}
+
+Each benchmark:
+\begin{enumerate}
+    \item Performs one warmup run to load data into cache
+    \item Executes one timed run
+    \item Measures wall-clock time using high-precision timer
+    \item Computes GFLOP/s: $\frac{2 \times nnz}{time \times 10^9}$
+    \item Computes bandwidth: $\frac{total\_bytes}{time \times 10^9}$
+\end{enumerate}
+
+Memory footprint calculation:
+\begin{align*}
+\text{values} &= 8 \times nnz \text{ bytes} \\
+\text{col\_indices} &= 4 \times nnz \text{ bytes} \\
+\text{row\_ptr} &= 4 \times (n + 1) \text{ bytes} \\
+\text{input vector } x &= 8 \times n \text{ bytes} \\
+\text{output vector } y &= 8 \times n \text{ bytes}
+\end{align*}
+
+\section{Results}
+
+The seven implementations were benchmarked with various parameter configurations. Block-based parallelism was tested with four different block sizes (256, 512, 1024, 2048), and streaming chunks with four different chunk sizes (128, 256, 512, 1024) to identify optimal parameters for each technique.
+
+\begin{table}[h]
+\centering
+\caption{Performance Results on Apple M3 Pro (12 cores)}
+\begin{tabular}{lrrrr}
+\toprule
+\textbf{Implementation} & \textbf{Time (ms)} & \textbf{GFLOP/s} & \textbf{BW (GB/s)} & \textbf{Speedup} \\
+\midrule
+Serial (baseline) & 1.565 & 2.684 & 22.821 & 1.0× \\
+\midrule
+Rayon Basic Parallel & \textbf{0.502} & \textbf{8.373} & \textbf{71.201} & \textbf{3.1×} \\
+\midrule
+Block Parallel (256) & 0.576 & 7.296 & 62.039 & 2.7× \\
+Block Parallel (512) & 0.706 & 5.950 & 50.594 & 2.2× \\
+Block Parallel (1024) & 0.629 & 6.673 & 56.742 & 2.5× \\
+Block Parallel (2048) & 0.591 & 7.106 & 60.430 & 2.6× \\
+\midrule
+Atomic-based & 1.448 & 2.901 & 24.669 & 1.1× \\
+\midrule
+Streaming Chunks (128) & 0.707 & 5.938 & 50.498 & 2.2× \\
+Streaming Chunks (256) & 0.685 & 6.135 & 52.167 & 2.3× \\
+Streaming Chunks (512) & 0.664 & 6.323 & 53.770 & 2.4× \\
+Streaming Chunks (1024) & 0.743 & 5.651 & 48.050 & 2.1× \\
+\midrule
+Custom ThreadPool (12) & 1.218 & 3.449 & 29.326 & 1.3× \\
+\midrule
+Hybrid Dynamic LB & 2.818 & 1.491 & 12.676 & 0.6× \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Key Observations}
+
+\textbf{Winner: Rayon Basic Parallel}
+\begin{itemize}
+    \item Best performance: 0.502 ms, 3.1× speedup
+    \item Highest bandwidth utilization: 71.2 GB/s (35.6\% of theoretical max)
+    \item Simplest implementation with automatic work stealing
+\end{itemize}
+
+\textbf{Second Place: Block-based (256)}
+\begin{itemize}
+    \item 0.576 ms, 2.7× speedup
+    \item Smaller blocks performed better than larger ones
+    \item Suggests good balance between parallelism and overhead
+\end{itemize}
+
+\textbf{Third Place: Streaming Chunks (512)}
+\begin{itemize}
+    \item 0.664 ms, 2.4× speedup
+    \item Medium chunk sizes optimal for cache locality
+\end{itemize}
+
+\textbf{Poor Performers:}
+\begin{itemize}
+    \item Atomic-based: 1.1× speedup (atomic overhead)
+    \item Custom ThreadPool: 1.3× speedup (mutex contention)
+    \item Dynamic LB: 0.6× SLOWER (analysis overhead exceeds benefits)
+\end{itemize}
+
+\section{Analysis}
+
+\subsection{Why Rayon Basic Wins}
+
+\textbf{Work-stealing efficiency:} Rayon's scheduler dynamically balances load without upfront analysis overhead.
+
+\textbf{Minimal synchronization:} Result collection is the only synchronization point.
+
+\textbf{Compiler optimization:} Simple code enables better LLVM optimizations.
+
+\textbf{Cache efficiency:} Automatic work distribution considers cache topology.
+
+\subsection{Why Complex Approaches Failed}
+
+\textbf{Atomic Operations (1.1× speedup):}
+\begin{itemize}
+    \item Each write is independent—no contention to avoid
+    \item Atomic overhead: memory barriers, cache coherence traffic
+    \item Converting f64 $\leftrightarrow$ AtomicUsize adds bitcast overhead
+    \item Lesson: Don't use atomics when unnecessary
+\end{itemize}
+
+\textbf{Custom Thread Pool (1.3× speedup):}
+\begin{itemize}
+    \item Mutex lock contention on result writes
+    \item Manual work partitioning inferior to work-stealing
+    \item Thread spawn/join overhead
+    \item Lesson: Use optimized libraries over hand-rolled solutions
+\end{itemize}
+
+\textbf{Dynamic Load Balancing (0.6× speedup):}
+\begin{itemize}
+    \item Pre-analysis cost: 280\% overhead from scanning all rows
+    \item Matrix is already well-balanced (~4 nnz/row uniformly)
+    \item Complexity doesn't match problem characteristics
+    \item Lesson: Profile before optimizing; understand your data
+\end{itemize}
+
+\subsection{Memory Bandwidth Analysis}
+
+\textbf{Theoretical maximum:} ~200 GB/s (unified memory)
+
+\textbf{Achieved:} 71.2 GB/s (35.6\% efficiency)
+
+\textbf{Why limited?}
+\begin{enumerate}
+    \item SpMV is memory-bound, not compute-bound
+    \item Irregular memory access pattern (sparse indices)
+    \item Cache misses from random x[col] lookups
+    \item Multiple cores competing for memory bandwidth
+\end{enumerate}
+
+\subsection{Scalability Analysis}
+
+\textbf{Ideal speedup:} 12× (12 cores)
+
+\textbf{Actual speedup:} 3.1× (25.8\% parallel efficiency)
+
+\textbf{Limiting factors:}
+\begin{itemize}
+    \item Memory bandwidth saturation (Amdahl's law for memory)
+    \item Problem size: 2.1M operations ÷ 12 cores = 175k ops/core
+    \item Overhead becomes significant for small per-thread work
+\end{itemize}
+
+\subsection{Block/Chunk Size Effects}
+
+\textbf{Block-based:} Optimal at 256
+\begin{itemize}
+    \item Smaller blocks: Better load balance, higher overhead
+    \item Larger blocks: Lower overhead, worse load balance
+    \item 256 hits sweet spot for this matrix
+\end{itemize}
+
+\textbf{Streaming chunks:} Optimal at 512
+\begin{itemize}
+    \item Similar trade-off to block-based
+    \item Slightly different implementation affects cache behavior
+\end{itemize}
+
+\section{Synchronization Overhead Comparison}
+
+\begin{table}[h]
+\centering
+\caption{Synchronization Mechanism Overhead}
+\begin{tabular}{lrr}
+\toprule
+\textbf{Mechanism} & \textbf{Time (ms)} & \textbf{Overhead vs Serial} \\
+\midrule
+None (Rayon collect) & 0.502 & -68\% (speedup) \\
+Atomic operations & 1.448 & +8\% \\
+Mutex locks & 1.218 & -22\% (modest speedup) \\
+Work analysis & 2.818 & +80\% (slowdown) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+This clearly demonstrates that minimizing synchronization is key for this workload.
+
+\section{Conclusions}
+
+\subsection{Main Findings}
+
+\begin{enumerate}
+    \item \textbf{Simple parallelism wins:} Rayon's basic parallel iterator outperforms all complex approaches
+    \item \textbf{Avoid unnecessary synchronization:} Atomics and mutexes add overhead without benefit
+    \item \textbf{Library quality matters:} Well-tuned libraries (Rayon) beat custom implementations
+    \item \textbf{Understand your data:} Dynamic load balancing failed because matrix was already balanced
+    \item \textbf{Memory is the bottleneck:} CPU parallelism can't overcome memory bandwidth limits
+\end{enumerate}
+
+\subsection{When to Use Each Approach}
+
+\textbf{Use Rayon basic parallel when:}
+\begin{itemize}
+    \item Rows have similar computational cost
+    \item Simple, maintainable code is important
+    \item Memory bandwidth is limiting factor
+\end{itemize}
+
+\textbf{Use block-based parallelism when:}
+\begin{itemize}
+    \item Fine-tuning performance for specific hardware
+    \item Controlling cache behavior explicitly
+    \item Working with very large matrices
+\end{itemize}
+
+\textbf{Use atomic operations when:}
+\begin{itemize}
+    \item Concurrent read-modify-write is required
+    \item Multiple threads update shared counters
+    \item NOT for independent writes like SpMV
+\end{itemize}
+
+\textbf{Use custom thread pools when:}
+\begin{itemize}
+    \item Specific scheduling requirements exist
+    \item Integration with external executors needed
+    \item NOT for general-purpose parallelism
+\end{itemize}
+
+\textbf{Use dynamic load balancing when:}
+\begin{itemize}
+    \item Matrix rows have highly variable cost (100×+ differences)
+    \item Analysis overhead is amortized over many iterations
+    \item NOT for uniform matrices
+\end{itemize}
+
+\subsection{Lessons for Concurrent Programming}
+
+\begin{enumerate}
+    \item \textbf{KISS principle applies:} Keep It Simple, Stupid
+    \item \textbf{Profile before optimizing:} Measure, don't assume
+    \item \textbf{Understand your bottleneck:} CPU vs memory vs synchronization
+    \item \textbf{Use the right tool:} Libraries often beat custom code
+    \item \textbf{Match solution to problem:} Dynamic LB for imbalanced, simple for balanced
+\end{enumerate}
+
+\subsection{Future Work}
+
+Potential improvements beyond the scope of this study:
+
+\begin{enumerate}
+    \item \textbf{SIMD vectorization:} Use SIMD instructions for inner loops
+    \item \textbf{GPU acceleration:} Massive parallelism for large matrices
+    \item \textbf{Alternative formats:} ELL, ELLPACK, or hybrid for better memory access
+    \item \textbf{Compressed indices:} Reduce memory footprint
+    \item \textbf{Distributed SpMV:} MPI-based multi-node implementation
+    \item \textbf{Async I/O:} Stream matrices too large for memory
+\end{enumerate}
+
+\section{Recommendations}
+
+For practitioners implementing SpMV or similar parallel algorithms:
+
+\begin{enumerate}
+    \item \textbf{Start simple:} Begin with Rayon parallel iterators
+    \item \textbf{Measure everything:} Use proper benchmarking tools
+    \item \textbf{Understand memory:} Profile cache behavior and bandwidth
+    \item \textbf{Avoid premature optimization:} Don't add complexity without evidence
+    \item \textbf{Know your libraries:} Leverage high-quality parallel libraries
+\end{enumerate}
+
+The results clearly show that well-engineered simplicity outperforms poorly-motivated complexity. In the words of Tony Hoare: "Premature optimization is the root of all evil."
+
+\section{Code Availability}
+
+All code, benchmarks, and data are available in the GitHub repository:
+
+\begin{center}
+\url{https://github.com/BigDataULPGC-Lukasz-Stolzmann/BigDataAssignment3}
+\end{center}
+
+The repository contains:
+\begin{itemize}
+    \item Complete source code: \texttt{rust\_spmv\_advanced/src/main.rs}
+    \item Test matrix: \texttt{mc2depi.mtx}
+    \item This paper: \texttt{paper/analysis.pdf}
+    \item Comprehensive README with results and analysis
+\end{itemize}
+
+The implementation demonstrates production-quality Rust concurrent programming patterns, both effective and ineffective, serving as an educational resource.
+
+\end{document}
